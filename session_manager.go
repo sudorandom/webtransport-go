@@ -3,6 +3,7 @@ package webtransport
 import (
 	"context"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -26,12 +27,14 @@ type sessionManager struct {
 
 	mx    sync.Mutex
 	conns map[quic.ConnectionTracingID]map[sessionID]*session
+	t     *testing.T
 }
 
-func newSessionManager(timeout time.Duration) *sessionManager {
+func newSessionManager(timeout time.Duration, t *testing.T) *sessionManager {
 	m := &sessionManager{
 		timeout: timeout,
 		conns:   make(map[quic.ConnectionTracingID]map[sessionID]*session),
+		t:       t,
 	}
 	m.ctx, m.ctxCancel = context.WithCancel(context.Background())
 	return m
@@ -42,8 +45,10 @@ func newSessionManager(timeout time.Duration) *sessionManager {
 // it starts a new go routine and waits for establishment of the session.
 // If that takes longer than timeout, the stream is reset.
 func (m *sessionManager) AddStream(connTracingID quic.ConnectionTracingID, str *quic.Stream, id sessionID) {
+	m.t.Logf("adding stream %d for session %d", str.StreamID(), id)
 	sess, isExisting := m.getOrCreateSession(connTracingID, id)
 	if isExisting {
+		m.t.Logf("session %d already exists, adding stream %d", id, str.StreamID())
 		sess.conn.addIncomingStream(str)
 		return
 	}
@@ -165,6 +170,7 @@ func (m *sessionManager) handleUniStream(str *quic.ReceiveStream, sess *session)
 
 // AddSession adds a new WebTransport session.
 func (m *sessionManager) AddSession(qconn *http3.Conn, id sessionID, str http3Stream) *Session {
+	m.t.Logf("adding session %d", id)
 	conn := newSession(id, qconn, str)
 	connTracingID := qconn.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID)
 
@@ -180,6 +186,7 @@ func (m *sessionManager) AddSession(qconn *http3.Conn, id sessionID, str http3St
 		// We might already have an entry of this session.
 		// This can happen when we receive a stream for this WebTransport session before we complete the HTTP request
 		// that establishes the session.
+		m.t.Logf("session %d already existed, closing created channel", id)
 		sess.conn = conn
 		close(sess.created)
 		return conn
@@ -188,6 +195,15 @@ func (m *sessionManager) AddSession(qconn *http3.Conn, id sessionID, str http3St
 	close(c)
 	sessions[id] = &session{created: c, conn: conn}
 	return conn
+}
+
+func (m *sessionManager) NumSessions(connTracingID quic.ConnectionTracingID) int {
+	m.mx.Lock()
+	defer m.mx.Unlock()
+	if conns, ok := m.conns[connTracingID]; ok {
+		return len(conns)
+	}
+	return 0
 }
 
 func (m *sessionManager) Close() {

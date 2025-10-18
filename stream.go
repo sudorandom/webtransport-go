@@ -50,11 +50,14 @@ type SendStream struct {
 }
 
 func newSendStream(str quicSendStream, hdr []byte, onClose func()) *SendStream {
-	return &SendStream{
-		str:       str,
-		streamHdr: hdr,
-		onClose:   onClose,
+	s := &SendStream{
+		str:     str,
+		onClose: onClose,
 	}
+	if len(hdr) > 0 {
+		s.streamHdr = hdr
+	}
+	return s
 }
 
 func (s *SendStream) maybeSendStreamHeader() (err error) {

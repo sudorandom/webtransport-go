@@ -9,22 +9,12 @@ import (
 	"net/url"
 	"sync"
 	"time"
+	"testing"
 	"unicode/utf8"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
-)
-
-const (
-	webTransportDraftOfferHeaderKey = "Sec-Webtransport-Http3-Draft02"
-	webTransportDraftHeaderKey      = "Sec-Webtransport-Http3-Draft"
-	webTransportDraftHeaderValue    = "draft02"
-)
-
-const (
-	webTransportFrameType     = 0x41
-	webTransportUniStreamType = 0x54
 )
 
 type Server struct {
@@ -43,6 +33,10 @@ type Server struct {
 	// If unset, a safe default is used: If the Origin header is set, it is checked that it
 	// matches the request's Host header.
 	CheckOrigin func(r *http.Request) bool
+
+	// T is the testing.T object to use for logging.
+	// This is only used for debugging and should not be set in production.
+	T *testing.T
 
 	ctx       context.Context // is closed when Close is called
 	ctxCancel context.CancelFunc
@@ -72,7 +66,7 @@ func (s *Server) timeout() time.Duration {
 func (s *Server) init() error {
 	s.ctx, s.ctxCancel = context.WithCancel(context.Background())
 
-	s.conns = newSessionManager(s.timeout())
+	s.conns = newSessionManager(s.timeout(), s.T)
 	if s.CheckOrigin == nil {
 		s.CheckOrigin = checkSameOrigin
 	}
@@ -81,7 +75,7 @@ func (s *Server) init() error {
 	if s.H3.AdditionalSettings == nil {
 		s.H3.AdditionalSettings = make(map[uint64]uint64, 1)
 	}
-	s.H3.AdditionalSettings[settingsEnableWebtransport] = 1
+	s.H3.AdditionalSettings[SettingsWtMaxSessions] = 1
 	s.H3.EnableDatagrams = true
 	if s.H3.StreamHijacker != nil {
 		return errors.New("StreamHijacker already set")
@@ -90,7 +84,7 @@ func (s *Server) init() error {
 		if isWebTransportError(err) {
 			return true, nil
 		}
-		if ft != webTransportFrameType {
+		if ft != WTStreamFrameType {
 			return false, nil
 		}
 		// Reading the varint might block if the peer sends really small frames, but this is fine.
@@ -106,7 +100,7 @@ func (s *Server) init() error {
 		return true, nil
 	}
 	s.H3.UniStreamHijacker = func(st http3.StreamType, connTracingID quic.ConnectionTracingID, str *quic.ReceiveStream, err error) (hijacked bool) {
-		if st != webTransportUniStreamType && !isWebTransportError(err) {
+		if st != WebTransportStreamType && !isWebTransportError(err) {
 			return false
 		}
 		s.conns.AddUniStream(connTracingID, str)
@@ -168,9 +162,6 @@ func (s *Server) Upgrade(w http.ResponseWriter, r *http.Request) (*Session, erro
 	if r.Proto != protocolHeader {
 		return nil, fmt.Errorf("unexpected protocol: %s", r.Proto)
 	}
-	if v, ok := r.Header[webTransportDraftOfferHeaderKey]; !ok || len(v) != 1 || v[0] != "1" {
-		return nil, fmt.Errorf("missing or invalid %s header", webTransportDraftOfferHeaderKey)
-	}
 	if !s.CheckOrigin(r) {
 		return nil, errors.New("webtransport: request origin not allowed")
 	}
@@ -188,8 +179,16 @@ func (s *Server) Upgrade(w http.ResponseWriter, r *http.Request) (*Session, erro
 	if !settings.EnableDatagrams {
 		return nil, errors.New("webtransport: missing datagram support")
 	}
+	maxSessions, ok := settings.Other[SettingsWtMaxSessions]
+	if !ok || maxSessions == 0 {
+		return nil, errors.New("webtransport: client did not enable webtransport")
+	}
+	connTracingID := conn.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID)
+	if uint64(s.conns.NumSessions(connTracingID)) >= maxSessions {
+		// TODO: what error code to use here?
+		return nil, errors.New("too many sessions")
+	}
 
-	w.Header().Add(webTransportDraftHeaderKey, webTransportDraftHeaderValue)
 	w.WriteHeader(http.StatusOK)
 	w.(http.Flusher).Flush()
 

@@ -12,6 +12,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"testing"
+
 	"github.com/quic-go/quic-go/quicvarint"
 )
 
@@ -36,6 +38,14 @@ type Dialer struct {
 	// If unset, quic.DialAddrEarly will be used.
 	DialAddr func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error)
 
+	// Additional HTTP/3 settings.
+	// It is invalid to specify any settings defined by RFC 9114 (HTTP/3) and RFC 9297 (HTTP Datagrams).
+	AdditionalSettings map[uint64]uint64
+
+	// T is the testing.T object to use for logging.
+	// This is only used for debugging and should not be set in production.
+	T *testing.T
+
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
@@ -49,7 +59,7 @@ func (d *Dialer) init() {
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
-	d.conns = *newSessionManager(timeout)
+	d.conns = *newSessionManager(timeout, d.T)
 	d.ctx, d.ctxCancel = context.WithCancel(context.Background())
 }
 
@@ -82,7 +92,6 @@ func (d *Dialer) Dial(ctx context.Context, urlStr string, reqHdr http.Header) (*
 	if reqHdr == nil {
 		reqHdr = http.Header{}
 	}
-	reqHdr.Set(webTransportDraftOfferHeaderKey, "1")
 	req := &http.Request{
 		Method: http.MethodConnect,
 		Header: reqHdr,
@@ -101,12 +110,13 @@ func (d *Dialer) Dial(ctx context.Context, urlStr string, reqHdr http.Header) (*
 		return nil, nil, err
 	}
 	tr := &http3.Transport{
-		EnableDatagrams: true,
+		EnableDatagrams:    true,
+		AdditionalSettings: d.AdditionalSettings,
 		StreamHijacker: func(ft http3.FrameType, connTracingID quic.ConnectionTracingID, str *quic.Stream, e error) (hijacked bool, err error) {
 			if isWebTransportError(e) {
 				return true, nil
 			}
-			if ft != webTransportFrameType {
+			if ft != WTStreamFrameType {
 				return false, nil
 			}
 			id, err := quicvarint.Read(quicvarint.NewReader(str))
@@ -120,7 +130,7 @@ func (d *Dialer) Dial(ctx context.Context, urlStr string, reqHdr http.Header) (*
 			return true, nil
 		},
 		UniStreamHijacker: func(st http3.StreamType, connTracingID quic.ConnectionTracingID, str *quic.ReceiveStream, err error) (hijacked bool) {
-			if st != webTransportUniStreamType && !isWebTransportError(err) {
+			if st != WebTransportStreamType {
 				return false
 			}
 			d.conns.AddUniStream(connTracingID, str)
@@ -144,8 +154,8 @@ func (d *Dialer) Dial(ctx context.Context, urlStr string, reqHdr http.Header) (*
 	if settings.Other == nil {
 		return nil, nil, errNoWebTransport
 	}
-	s, ok := settings.Other[settingsEnableWebtransport]
-	if !ok || s != 1 {
+	s, ok := settings.Other[SettingsWtMaxSessions]
+	if !ok || s == 0 {
 		return nil, nil, errNoWebTransport
 	}
 

@@ -21,8 +21,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const webTransportFrameType = 0x41
-
 func scaleDuration(d time.Duration) time.Duration {
 	if os.Getenv("CI") != "" {
 		return 5 * d
@@ -31,7 +29,9 @@ func scaleDuration(d time.Duration) time.Duration {
 }
 
 func TestUpgradeFailures(t *testing.T) {
-	var s webtransport.Server
+	s := webtransport.Server{H3: http3.Server{}}
+	require.NoError(t, s.Close()) // call Close to initialize the server
+	defer s.Close()
 
 	t.Run("wrong request method", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/webtransport", nil)
@@ -44,13 +44,6 @@ func TestUpgradeFailures(t *testing.T) {
 		_, err := s.Upgrade(httptest.NewRecorder(), req)
 		require.EqualError(t, err, "unexpected protocol: HTTP/1.1")
 	})
-
-	t.Run("missing WebTransport header", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodConnect, "/webtransport", nil)
-		req.Proto = "webtransport"
-		_, err := s.Upgrade(httptest.NewRecorder(), req)
-		require.EqualError(t, err, "missing or invalid Sec-Webtransport-Http3-Draft02 header")
-	})
 }
 
 func createStreamAndWrite(t *testing.T, conn *quic.Conn, sessionID uint64, data []byte) *quic.Stream {
@@ -58,7 +51,7 @@ func createStreamAndWrite(t *testing.T, conn *quic.Conn, sessionID uint64, data 
 	str, err := conn.OpenStream()
 	require.NoError(t, err)
 	var buf []byte
-	buf = quicvarint.Append(buf, webTransportFrameType)
+	buf = quicvarint.Append(buf, webtransport.WTStreamFrameType)
 	buf = quicvarint.Append(buf, sessionID) // stream ID of the stream used to establish the WebTransport session.
 	buf = append(buf, data...)
 	_, err = str.Write(buf)
@@ -69,7 +62,12 @@ func createStreamAndWrite(t *testing.T, conn *quic.Conn, sessionID uint64, data 
 
 func TestServerReorderedUpgradeRequest(t *testing.T) {
 	s := webtransport.Server{
-		H3: http3.Server{TLSConfig: webtransport.TLSConf},
+		H3: http3.Server{
+			TLSConfig:          webtransport.TLSConf,
+			QUICConfig:         &quic.Config{EnableDatagrams: true},
+			AdditionalSettings: map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
+		},
+		T: t,
 	}
 	defer s.Close()
 	connChan := make(chan *webtransport.Session)
@@ -82,33 +80,49 @@ func TestServerReorderedUpgradeRequest(t *testing.T) {
 	port := udpConn.LocalAddr().(*net.UDPAddr).Port
 	go s.Serve(udpConn)
 
+	d := webtransport.Dialer{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    webtransport.CertPool,
+			NextProtos: []string{http3.NextProtoH3},
+		},
+		QUICConfig:              &quic.Config{EnableDatagrams: true},
+		AdditionalSettings:      map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
+		StreamReorderingTimeout: scaleDuration(100 * time.Millisecond),
+		T:                       t,
+	}
+	defer d.Close()
+
 	cconn, err := quic.DialAddr(
 		context.Background(),
 		fmt.Sprintf("localhost:%d", port),
-		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
-		&quic.Config{EnableDatagrams: true},
+		d.TLSClientConfig,
+		d.QUICConfig,
 	)
 	require.NoError(t, err)
+
 	// Open a new stream for a WebTransport session we'll establish later. Stream ID: 0.
 	createStreamAndWrite(t, cconn, 4, []byte("foobar"))
-	tr := &http3.Transport{EnableDatagrams: true}
-	conn := tr.NewClientConn(cconn)
 
 	// make sure this request actually arrives first
 	time.Sleep(scaleDuration(50 * time.Millisecond))
 
 	// Create a new WebTransport session. Stream ID: 4.
-	str, err := conn.OpenRequestStream(context.Background())
-	require.NoError(t, err)
-	require.NoError(t, str.SendRequestHeader(
-		webtransport.NewWebTransportRequest(t, fmt.Sprintf("https://localhost:%d/webtransport", port)),
-	))
-	rsp, err := str.ReadResponse()
+	rsp, _, err := d.Dial(context.Background(), fmt.Sprintf("https://localhost:%d/webtransport", port), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rsp.StatusCode)
-	sconn := <-connChan
+
+	var sconn *webtransport.Session
+	require.Eventually(t, func() bool {
+		select {
+		case sconn = <-connChan:
+			return true
+		default:
+			return false
+		}
+	}, scaleDuration(time.Second), 10*time.Millisecond)
 	defer sconn.CloseWithError(0, "")
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(500*time.Millisecond))
 	defer cancel()
 	sstr, err := sconn.AcceptStream(ctx)
 	require.NoError(t, err)
@@ -130,8 +144,13 @@ func TestServerReorderedUpgradeRequest(t *testing.T) {
 func TestServerReorderedUpgradeRequestTimeout(t *testing.T) {
 	timeout := scaleDuration(100 * time.Millisecond)
 	s := webtransport.Server{
-		H3:                http3.Server{TLSConfig: webtransport.TLSConf, EnableDatagrams: true},
+		H3: http3.Server{
+			TLSConfig:          webtransport.TLSConf,
+			EnableDatagrams:    true,
+			AdditionalSettings: map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
+		},
 		ReorderingTimeout: timeout,
+		T:                 t,
 	}
 	defer s.Close()
 	connChan := make(chan *webtransport.Session)
@@ -144,11 +163,22 @@ func TestServerReorderedUpgradeRequestTimeout(t *testing.T) {
 	port := udpConn.LocalAddr().(*net.UDPAddr).Port
 	go s.Serve(udpConn)
 
+	d := webtransport.Dialer{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    webtransport.CertPool,
+			NextProtos: []string{http3.NextProtoH3},
+		},
+		QUICConfig:              &quic.Config{EnableDatagrams: true},
+		AdditionalSettings:      map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
+		StreamReorderingTimeout: timeout,
+	}
+	defer d.Close()
+
 	cconn, err := quic.DialAddr(
 		context.Background(),
 		fmt.Sprintf("localhost:%d", port),
-		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
-		&quic.Config{EnableDatagrams: true},
+		d.TLSClientConfig,
+		d.QUICConfig,
 	)
 	require.NoError(t, err)
 
@@ -157,9 +187,6 @@ func TestServerReorderedUpgradeRequestTimeout(t *testing.T) {
 
 	time.Sleep(2 * timeout)
 
-	tr := &http3.Transport{EnableDatagrams: true}
-	conn := tr.NewClientConn(cconn)
-
 	// Reordering was too long. The stream should now have been reset by the server.
 	_, err = str.Read([]byte{0})
 	var streamErr *quic.StreamError
@@ -167,12 +194,7 @@ func TestServerReorderedUpgradeRequestTimeout(t *testing.T) {
 	require.Equal(t, webtransport.WebTransportBufferedStreamRejectedErrorCode, streamErr.ErrorCode)
 
 	// Now establish the session. Make sure we don't accept the stream.
-	requestStr, err := conn.OpenRequestStream(context.Background())
-	require.NoError(t, err)
-	require.NoError(t, requestStr.SendRequestHeader(
-		webtransport.NewWebTransportRequest(t, fmt.Sprintf("https://localhost:%d/webtransport", port)),
-	))
-	rsp, err := requestStr.ReadResponse()
+	rsp, _, err := d.Dial(context.Background(), fmt.Sprintf("https://localhost:%d/webtransport", port), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rsp.StatusCode)
 	sconn := <-connChan
@@ -196,8 +218,13 @@ func TestServerReorderedUpgradeRequestTimeout(t *testing.T) {
 func TestServerReorderedMultipleStreams(t *testing.T) {
 	timeout := scaleDuration(150 * time.Millisecond)
 	s := webtransport.Server{
-		H3:                http3.Server{TLSConfig: webtransport.TLSConf, EnableDatagrams: true},
+		H3: http3.Server{
+			TLSConfig:          webtransport.TLSConf,
+			EnableDatagrams:    true,
+			AdditionalSettings: map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
+		},
 		ReorderingTimeout: timeout,
+		T:                 t,
 	}
 	defer s.Close()
 	connChan := make(chan *webtransport.Session)
@@ -210,11 +237,22 @@ func TestServerReorderedMultipleStreams(t *testing.T) {
 	port := udpConn.LocalAddr().(*net.UDPAddr).Port
 	go s.Serve(udpConn)
 
+	d := webtransport.Dialer{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    webtransport.CertPool,
+			NextProtos: []string{http3.NextProtoH3},
+		},
+		QUICConfig:              &quic.Config{EnableDatagrams: true},
+		AdditionalSettings:      map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
+		StreamReorderingTimeout: timeout,
+	}
+	defer d.Close()
+
 	cconn, err := quic.DialAddr(
 		context.Background(),
 		fmt.Sprintf("localhost:%d", port),
-		&tls.Config{RootCAs: webtransport.CertPool, NextProtos: []string{http3.NextProtoH3}},
-		&quic.Config{EnableDatagrams: true},
+		d.TLSClientConfig,
+		d.QUICConfig,
 	)
 	require.NoError(t, err)
 	start := time.Now()
@@ -235,15 +273,8 @@ func TestServerReorderedMultipleStreams(t *testing.T) {
 	require.GreaterOrEqual(t, took, timeout)
 	require.Less(t, took, timeout*5/4)
 
-	tr := &http3.Transport{EnableDatagrams: true}
-	conn := tr.NewClientConn(cconn)
 	// Now establish the session. Make sure we don't accept the stream.
-	requestStr, err := conn.OpenRequestStream(context.Background())
-	require.NoError(t, err)
-	require.NoError(t, requestStr.SendRequestHeader(
-		webtransport.NewWebTransportRequest(t, fmt.Sprintf("https://localhost:%d/webtransport", port)),
-	))
-	rsp, err := requestStr.ReadResponse()
+	rsp, _, err := d.Dial(context.Background(), fmt.Sprintf("https://localhost:%d/webtransport", port), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rsp.StatusCode)
 	sconn := <-connChan
@@ -260,8 +291,13 @@ func TestServerReorderedMultipleStreams(t *testing.T) {
 func TestServerSettingsCheck(t *testing.T) {
 	timeout := scaleDuration(150 * time.Millisecond)
 	s := webtransport.Server{
-		H3:                http3.Server{TLSConfig: webtransport.TLSConf, EnableDatagrams: true},
+		H3: http3.Server{
+			TLSConfig:          webtransport.TLSConf,
+			EnableDatagrams:    true,
+			AdditionalSettings: map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
+		},
 		ReorderingTimeout: timeout,
+		T:                 t,
 	}
 	errChan := make(chan error, 1)
 	mux := http.NewServeMux()

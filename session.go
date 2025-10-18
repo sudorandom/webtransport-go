@@ -16,7 +16,6 @@ import (
 // sessionID is the WebTransport Session ID
 type sessionID uint64
 
-const closeWebtransportSessionCapsuleType http3.CapsuleType = 0x2843
 
 type acceptQueue[T any] struct {
 	mx sync.Mutex
@@ -91,9 +90,6 @@ type Session struct {
 	conn      http3Conn
 	str       http3Stream
 
-	streamHdr    []byte
-	uniStreamHdr []byte
-
 	ctx      context.Context
 	closeMx  sync.Mutex
 	closeErr error // not nil once the session is closed
@@ -121,15 +117,6 @@ func newSession(sessionID sessionID, conn http3Conn, str http3Stream) *Session {
 		uniAcceptQueue:  *newAcceptQueue[*ReceiveStream](),
 		streams:         *newStreamsMap(),
 	}
-	// precompute the headers for unidirectional streams
-	c.uniStreamHdr = make([]byte, 0, 2+quicvarint.Len(uint64(c.sessionID)))
-	c.uniStreamHdr = quicvarint.Append(c.uniStreamHdr, webTransportUniStreamType)
-	c.uniStreamHdr = quicvarint.Append(c.uniStreamHdr, uint64(c.sessionID))
-	// precompute the headers for bidirectional streams
-	c.streamHdr = make([]byte, 0, 2+quicvarint.Len(uint64(c.sessionID)))
-	c.streamHdr = quicvarint.Append(c.streamHdr, webTransportFrameType)
-	c.streamHdr = quicvarint.Append(c.streamHdr, uint64(c.sessionID))
-
 	go func() {
 		defer ctxCancel()
 		c.handleConn()
@@ -152,7 +139,7 @@ func (s *Session) parseNextCapsule() error {
 			return err
 		}
 		switch typ {
-		case closeWebtransportSessionCapsuleType:
+		case CloseSessionCapsuleType:
 			b := make([]byte, 4)
 			if _, err := io.ReadFull(r, b); err != nil {
 				return err
@@ -179,7 +166,9 @@ func (s *Session) parseNextCapsule() error {
 func (s *Session) addStream(qstr *quic.Stream, addStreamHeader bool) *Stream {
 	var hdr []byte
 	if addStreamHeader {
-		hdr = s.streamHdr
+		hdr = make([]byte, 0, 1+quicvarint.Len(uint64(s.sessionID)))
+		hdr = quicvarint.Append(hdr, WTStreamFrameType)
+		hdr = quicvarint.Append(hdr, uint64(s.sessionID))
 	}
 	str := newStream(qstr, hdr, func() { s.streams.RemoveStream(qstr.StreamID()) })
 	s.streams.AddStream(qstr.StreamID(), str.closeWithSession)
@@ -193,7 +182,10 @@ func (s *Session) addReceiveStream(qstr *quic.ReceiveStream) *ReceiveStream {
 }
 
 func (s *Session) addSendStream(qstr *quic.SendStream) *SendStream {
-	str := newSendStream(qstr, s.uniStreamHdr, func() { s.streams.RemoveStream(qstr.StreamID()) })
+	hdr := make([]byte, 0, 1+quicvarint.Len(uint64(s.sessionID)))
+	hdr = quicvarint.Append(hdr, WebTransportStreamType)
+	hdr = quicvarint.Append(hdr, uint64(s.sessionID))
+	str := newSendStream(qstr, hdr, func() { s.streams.RemoveStream(qstr.StreamID()) })
 	s.streams.AddStream(qstr.StreamID(), str.closeWithSession)
 	return str
 }
@@ -403,7 +395,7 @@ func (s *Session) CloseWithError(code SessionErrorCode, msg string) error {
 	b = append(b, []byte(msg)...)
 	if err := http3.WriteCapsule(
 		quicvarint.NewWriter(s.str),
-		closeWebtransportSessionCapsuleType,
+		CloseSessionCapsuleType,
 		b,
 	); err != nil {
 		return err

@@ -26,12 +26,12 @@ func scaleDuration(d time.Duration) time.Duration {
 }
 
 func streamHeaderBidirectional(sessionID uint64) []byte {
-	hdr := quicvarint.Append(nil, webTransportFrameType)
+	hdr := quicvarint.Append(nil, WTStreamFrameType)
 	return quicvarint.Append(hdr, sessionID)
 }
 
 func streamHeaderUnidirectional(sessionID uint64) []byte {
-	hdr := quicvarint.Append(nil, webTransportUniStreamType)
+	hdr := quicvarint.Append(nil, WebTransportStreamType)
 	return quicvarint.Append(hdr, sessionID)
 }
 

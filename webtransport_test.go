@@ -45,16 +45,18 @@ func runServer(t *testing.T, s *webtransport.Server) (addr *net.UDPAddr, close f
 func establishSession(t *testing.T, handler func(*webtransport.Session)) (sess *webtransport.Session, close func()) {
 	s := &webtransport.Server{
 		H3: http3.Server{
-			TLSConfig:  webtransport.TLSConf,
-			QUICConfig: &quic.Config{Tracer: qlog.DefaultConnectionTracer, EnableDatagrams: true},
+			TLSConfig:          webtransport.TLSConf,
+			QUICConfig:         &quic.Config{Tracer: qlog.DefaultConnectionTracer, EnableDatagrams: true},
+			AdditionalSettings: map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
 		},
 	}
 	addHandler(t, s, handler)
 
 	addr, closeServer := runServer(t, s)
 	d := webtransport.Dialer{
-		TLSClientConfig: &tls.Config{RootCAs: webtransport.CertPool},
-		QUICConfig:      &quic.Config{Tracer: qlog.DefaultConnectionTracer, EnableDatagrams: true},
+		TLSClientConfig:    &tls.Config{RootCAs: webtransport.CertPool},
+		QUICConfig:         &quic.Config{Tracer: qlog.DefaultConnectionTracer, EnableDatagrams: true},
+		AdditionalSettings: map[uint64]uint64{webtransport.SettingsWtMaxSessions: 1},
 	}
 	defer d.Close()
 	url := fmt.Sprintf("https://localhost:%d/webtransport", addr.Port)
@@ -64,7 +66,6 @@ func establishSession(t *testing.T, handler func(*webtransport.Session)) (sess *
 	return sess, func() {
 		closeServer()
 		s.Close()
-		d.Close()
 	}
 }
 
